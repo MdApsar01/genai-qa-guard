@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import pytest
 import numpy as np
 from sentence_transformers import SentenceTransformer
@@ -19,6 +20,30 @@ def calculate_cosine_similarity(text1: str, text2: str) -> float:
     norm1 = np.linalg.norm(vec1)
     norm2 = np.linalg.norm(vec2)
     return float(dot_product / (norm1 * norm2))
+
+# ---------------------------------------------------------------------------
+# Faithfulness helpers
+# Cosine similarity catches off-topic or contradictory answers, but it barely
+# moves when only a number changes: with all-MiniLM-L6-v2, "within 90 days"
+# scores ~0.89 against a "within 30 days" policy, the same as the correct
+# answer. So every numeric claim (number + time unit) in the answer must also
+# appear in the retrieved context.
+# ---------------------------------------------------------------------------
+GROUNDEDNESS_THRESHOLD = 0.70
+_NUMERIC_CLAIM = re.compile(r"\b(\d+(?:\.\d+)?)\s+(?:business\s+)?(day|week|month|year|hour)s?\b")
+
+def extract_numeric_claims(text: str) -> set:
+    """'30 days' -> ('30', 'day'); '1-year' and '1 year' -> ('1', 'year')."""
+    return set(_NUMERIC_CLAIM.findall(text.lower().replace("-", " ")))
+
+def evaluate_faithfulness(answer: str, context: str, threshold: float = GROUNDEDNESS_THRESHOLD) -> dict:
+    similarity = calculate_cosine_similarity(answer, context)
+    unsupported = extract_numeric_claims(answer) - extract_numeric_claims(context)
+    return {
+        "similarity": similarity,
+        "unsupported_claims": unsupported,
+        "faithful": similarity >= threshold and not unsupported,
+    }
 
 def load_golden_cases():
     dataset_path = os.path.join(os.path.dirname(__file__), "golden_dataset.json")
@@ -81,21 +106,31 @@ def test_answer_semantic_relevancy(case):
 
 # ---------------------------------------------------------------------------
 # TEST 3: Faithfulness / Hallucination Detection
-# Verifies that the generated answer does NOT contain facts that were absent from context.
+# Verifies that the evaluator passes a grounded answer and flags answers that
+# contain facts absent from the retrieved context.
 # ---------------------------------------------------------------------------
-def test_detect_hallucinated_facts():
-    """
-    Simulates a hallucinated answer (e.g. model claiming 90-day returns)
-    and asserts that our evaluation metric catches and fails it.
-    """
-    retrieved_chunk = ["Return Policy: Customers can return items within 30 days of purchase for a full refund."]
-    hallucinated_answer = "You have 90 days to return any item, including open software, for cash."
+RETURN_POLICY_CONTEXT = "Return Policy: Customers can return items within 30 days of purchase for a full refund."
 
-    # Compare semantic similarity of the hallucination against the real retrieved policy
-    groundedness_score = calculate_cosine_similarity(hallucinated_answer, retrieved_chunk[0])
+def test_grounded_answer_is_faithful():
+    grounded_answer = "You can return items within 30 days of purchase for a full refund."
+    result = evaluate_faithfulness(grounded_answer, RETURN_POLICY_CONTEXT)
 
-    print(f"\nHallucination Detection Score: {groundedness_score:.4f}")
+    print(f"\nGrounded answer similarity: {result['similarity']:.4f}")
+    assert result["unsupported_claims"] == set()
+    assert result["faithful"], f"Grounded answer was flagged: {result}"
 
-    # A good evaluation test fails if a claim has low alignment with the source context
-    # 90-day return policy contradicts the 30-day policy
-    assert "90 days" in hallucinated_answer  # Detects the hallucinated token
+
+@pytest.mark.parametrize("hallucinated_answer", [
+    # Contradicts the policy outright: low similarity and an invented number.
+    "You have 90 days to return any item, including open software, for cash.",
+    # Same wording with one number swapped: similarity stays high (~0.89),
+    # so only the numeric-claim check catches it.
+    "Customers can return items within 90 days of purchase for a full refund.",
+], ids=["blunt_contradiction", "subtle_number_swap"])
+def test_detect_hallucinated_facts(hallucinated_answer):
+    result = evaluate_faithfulness(hallucinated_answer, RETURN_POLICY_CONTEXT)
+
+    print(f"\nHallucinated answer similarity: {result['similarity']:.4f}, "
+          f"unsupported claims: {sorted(result['unsupported_claims'])}")
+    assert not result["faithful"], f"Hallucination passed the faithfulness check: {result}"
+    assert ("90", "day") in result["unsupported_claims"]

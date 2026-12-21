@@ -92,6 +92,8 @@ It verifies:
 - whether the answer is semantically aligned with expected ground truth
 - whether the answer avoids hallucinated or unsupported claims
 
+Semantic similarity alone can't catch a changed number: "within 90 days" scores about 0.89 against a "within 30 days" policy, the same as the correct answer. So the faithfulness check also requires every numeric claim in the answer (a number with a time unit) to appear in the retrieved context.
+
 ### 4. Security & Prompt Injection Testing
 
 This layer tests the system against adversarial prompts designed to:
@@ -110,9 +112,9 @@ This repository includes a custom Python MCP Server (`mcp_server/server.py`) bui
 
 ### Exposed MCP Tools
 
-1. `evaluate_rag_query(query)`: Queries ChromaDB, retrieves context chunks, and evaluates the generated answer.
-2. `run_tests(target)`: Executes the project’s pytest suites against a specified target path and returns the result summary.
-3. `policy://store/current`: Exposes the active policy knowledge base as a readable MCP resource.
+1. `evaluate_rag_query(query)`: Retrieves the top context chunks from ChromaDB for a question and returns them with the generated answer as JSON.
+2. `run_security_scan(prompt)`: Checks an adversarial prompt against the guardrail in memory and reports whether it was blocked, or whether the answer leaked secret-like tokens.
+3. `run_golden_benchmark()`: Runs every case in `tests/evals/golden_dataset.json` and returns each answer's cosine similarity to its ground truth, with PASS/FAIL against the case's threshold.
 
 ### Connecting to Claude Desktop
 
